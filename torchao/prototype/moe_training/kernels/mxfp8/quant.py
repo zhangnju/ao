@@ -1,13 +1,24 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD 3-Clause license found in the
+# LICENSE file in the root directory of this source tree.
+
 from typing import Tuple
 
 import torch
 from torch import Tensor
 from torch.utils._triton import has_triton
 
+from torchao.prototype.moe_training.kernels.mxfp8.cutedsl_quantize_3d import (
+    _cutedsl_runtime_available,
+    mxfp8_quantize_cutedsl_3d,
+)
 from torchao.prototype.mx_formats.utils import to_blocked
 from torchao.utils import (
     ceil_div,
     is_cuda_version_at_least,
+    is_sm_at_least_90,
     is_sm_at_least_100,
     torch_version_at_least,
 )
@@ -846,20 +857,46 @@ else:
         )
 
 
+_lib_mxfp8 = torch.library.Library("torchao", "FRAGMENT")
+try:
+    _lib_mxfp8.define(
+        "mxfp8_quantize_3d(Tensor input, int scale_dim_n, str fp8_format, str scaling_mode) -> (Tensor, Tensor)",
+        tags=[torch._C.Tag.needs_fixed_stride_order],
+    )
+except RuntimeError:
+    pass
+try:
+    _lib_mxfp8.define(
+        "mx_block_rearrange_2d_M_groups(Tensor scales_tensor, Tensor input_group_end_offsets, int chunks_per_tb) -> Tensor",
+        tags=[torch._C.Tag.needs_fixed_stride_order],
+    )
+except RuntimeError:
+    pass
+
+
+def _has_cuda_dispatch_kernel(opname: str) -> bool:
+    try:
+        return torch._C._dispatch_has_kernel_for_dispatch_key(opname, "CUDA")
+    except Exception:
+        return False
+
+
 _mxfp8_cuda_kernels_available = (
     torch.cuda.is_available()
     and is_sm_at_least_100()
     and is_cuda_version_at_least(12, 8)
+    and _has_cuda_dispatch_kernel("torchao::mxfp8_quantize_3d")
+)
+_mxfp8_cutedsl_kernels_available = (
+    torch.cuda.is_available()
+    and is_sm_at_least_90()
+    and is_cuda_version_at_least(12, 8)
+    and _cutedsl_runtime_available()
 )
 
 if _mxfp8_cuda_kernels_available:
-    lib = torch.library.Library("torchao", "FRAGMENT")
-    lib.define(
-        "mxfp8_quantize_3d(Tensor input, int scale_dim_n, str fp8_format, str scaling_mode) -> (Tensor, Tensor)",
-        tags=[torch._C.Tag.needs_fixed_stride_order],
-    )
 
-    def mxfp8_quantize_cuda_3d(
+    def _mxfp8_quantize_cuda_3d_cpp(
         x: torch.Tensor,
         block_size: int = 32,
         scaling_mode: str = "floor",
@@ -906,11 +943,6 @@ if _mxfp8_cuda_kernels_available:
         return q_data, scales
 
     # CUDA kernel for per group blocked layout transform with groups along M
-    lib.define(
-        "mx_block_rearrange_2d_M_groups(Tensor scales_tensor, Tensor input_group_end_offsets, int chunks_per_tb) -> Tensor",
-        tags=[torch._C.Tag.needs_fixed_stride_order],
-    )
-
     def mx_block_rearrange_2d_M_groups_cuda(
         scales_tensor: torch.Tensor,
         input_group_end_offsets: torch.Tensor,
@@ -974,7 +1006,7 @@ if _mxfp8_cuda_kernels_available:
         return scales_tensor.new_empty((padded_rows, padded_cols))
 
     # CUDA kernel for fused padding of token groups
-    lib.define(
+    _lib_mxfp8.define(
         "fused_pad_token_groups(Tensor inputs, Tensor group_end_offsets, int alignment_size) -> (Tensor, Tensor, Tensor)",
         tags=[torch._C.Tag.needs_fixed_stride_order],
     )
@@ -1051,7 +1083,7 @@ if _mxfp8_cuda_kernels_available:
         return padded_tokens, padded_group_start_offsets, padded_group_end_offsets
 
     # CUDA kernel for fused unpadding of token groups
-    lib.define(
+    _lib_mxfp8.define(
         "fused_unpad_token_groups(Tensor inputs, Tensor group_end_offsets, Tensor padded_group_start_offsets, int num_tokens, int alignment_size) -> Tensor",
         tags=[torch._C.Tag.needs_fixed_stride_order],
     )
@@ -1115,7 +1147,7 @@ if _mxfp8_cuda_kernels_available:
 
 else:
 
-    def mxfp8_quantize_cuda_3d(
+    def _mxfp8_quantize_cuda_3d_cpp(
         x: torch.Tensor,
         block_size: int = 32,
         scaling_mode: str = "floor",
@@ -1152,3 +1184,49 @@ else:
         raise NotImplementedError(
             "fused_unpad_token_groups_cuda is not implemented on this device"
         )
+
+
+def mxfp8_quantize_cuda_3d(
+    x: torch.Tensor,
+    block_size: int = 32,
+    scaling_mode: str = "floor",
+    backend: str = "cuda",
+    stage_count: int = 2,
+    blocked_scale_output: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Quantize a 3D tensor of shape (E, N, K) with scaling along N in blocks of 32.
+
+    Backend selection:
+    - ``backend='cuda'``: force CUDA C++ op.
+    - ``backend='cutedsl'``: force CuTeDSL kernel.
+    """
+    assert backend in ("cuda", "cutedsl"), "backend must be one of {'cuda', 'cutedsl'}"
+
+    if backend == "cuda":
+        if blocked_scale_output:
+            raise NotImplementedError(
+                "blocked_scale_output is currently only supported by the CuTeDSL backend"
+            )
+        return _mxfp8_quantize_cuda_3d_cpp(
+            x,
+            block_size=block_size,
+            scaling_mode=scaling_mode,
+        )
+
+    if backend == "cutedsl":
+        if not _mxfp8_cutedsl_kernels_available:
+            raise NotImplementedError(
+                "CuTeDSL mxfp8_quantize_3d backend requires CUDA, SM90+, CUDA 12.8+, and nvidia-cutlass-dsl runtime"
+            )
+        return mxfp8_quantize_cutedsl_3d(
+            x,
+            block_size=block_size,
+            scaling_mode=scaling_mode,
+            stage_count=stage_count,
+            blocked_scale_output=blocked_scale_output,
+        )
+    raise NotImplementedError(
+        "mxfp8_quantize_cuda_3d is not implemented on this device. "
+        "Expected SM100+ for CUDA C++ kernel, or SM100+ with CuTeDSL runtime."
+    )

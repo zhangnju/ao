@@ -28,7 +28,6 @@ from torchao.prototype.moe_training.kernels.jagged_float8_scales import (
     triton_fp8_per_group_rowwise_scales,
 )
 from torchao.prototype.moe_training.kernels.mxfp8 import (
-    _mxfp8_cuda_kernels_available,
     fused_pad_token_groups_cuda,
     fused_unpad_token_groups_cuda,
     mx_block_rearrange_2d_M_groups_cuda,
@@ -41,6 +40,10 @@ from torchao.prototype.moe_training.kernels.mxfp8 import (
     triton_mx_block_rearrange_2d_K_groups,
     triton_mx_block_rearrange_2d_M_groups,
     triton_mx_block_rearrange_per_group_3d,
+)
+from torchao.prototype.moe_training.kernels.mxfp8.quant import (
+    _mxfp8_cuda_kernels_available,
+    _mxfp8_cutedsl_kernels_available,
 )
 from torchao.prototype.moe_training.utils import (
     _is_column_major,
@@ -375,7 +378,13 @@ def test_triton_mx_block_rearrange_2d_K_groups(
 @pytest.mark.parametrize("K", (32, 1536, 5120, 7168, 8192))
 @pytest.mark.parametrize("input_dtype", (torch.bfloat16,))
 @pytest.mark.parametrize("scaling_mode", (ScaleCalculationMode.FLOOR,))
-def test_cuda_mx_dim1_3d_numerics(E, N, K, input_dtype, scaling_mode):
+@pytest.mark.parametrize("backend", ("cuda", "cutedsl"))
+def test_cuda_mx_dim1_3d_numerics(E, N, K, input_dtype, scaling_mode, backend):
+    if backend == "cuda" and not _mxfp8_cuda_kernels_available:
+        pytest.skip("CUDA C++ mxfp8_quantize_3d backend is unavailable")
+    if backend == "cutedsl" and not _mxfp8_cutedsl_kernels_available:
+        pytest.skip("CuTeDSL mxfp8_quantize_3d backend is unavailable")
+
     scaling_mode_str = (
         "floor" if scaling_mode == ScaleCalculationMode.FLOOR else "rceil"
     )
@@ -402,7 +411,10 @@ def test_cuda_mx_dim1_3d_numerics(E, N, K, input_dtype, scaling_mode):
     s_d1_ref = s_d1_ref.transpose(-2, -1)
 
     y_d1, s_d1 = mxfp8_quantize_cuda_3d(
-        x, block_size=block_size, scaling_mode=scaling_mode_str
+        x,
+        block_size=block_size,
+        scaling_mode=scaling_mode_str,
+        backend=backend,
     )
     # Check scales
     torch.testing.assert_close(s_d1, s_d1_ref, rtol=0, atol=0)

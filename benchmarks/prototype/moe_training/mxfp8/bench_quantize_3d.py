@@ -39,10 +39,12 @@ class ExperimentResult:
     to_mx_us: float
     cuda_2d_us: float
     cuda_3d_us: float
+    cutedsl_3d_us: float
     # mem bw
     to_mx_gbps: float
     cuda_2d_gbps: float
     cuda_3d_gbps: float
+    cutedsl_3d_gbps: float
 
 
 @dataclass(frozen=True)
@@ -117,12 +119,33 @@ def run_experiment(config: ExperimentConfig) -> ExperimentResult:
     )
 
     # bench 3d cuda kernel
-    data_cuda_3d, scales_cuda_3d = mxfp8_quantize_cuda_3d(input_tensor)
+    data_cuda_3d, scales_cuda_3d = mxfp8_quantize_cuda_3d(
+        input_tensor,
+        block_size=block_size,
+        scaling_mode=str(config.scaling_mode.value),
+        backend="cuda",
+    )
     time_cuda_3d_us = benchmark_cuda_function_in_microseconds(
         mxfp8_quantize_cuda_3d,
         input_tensor,
         block_size=block_size,
         scaling_mode=str(config.scaling_mode.value),
+        backend="cuda",
+    )
+
+    # bench 3d CuTeDSL kernel
+    _, _ = mxfp8_quantize_cuda_3d(
+        input_tensor,
+        block_size=block_size,
+        scaling_mode=str(config.scaling_mode.value),
+        backend="cutedsl",
+    )
+    time_cutedsl_3d_us = benchmark_cuda_function_in_microseconds(
+        mxfp8_quantize_cuda_3d,
+        input_tensor,
+        block_size=block_size,
+        scaling_mode=str(config.scaling_mode.value),
+        backend="cutedsl",
     )
 
     # mem bw calculations
@@ -139,16 +162,19 @@ def run_experiment(config: ExperimentConfig) -> ExperimentResult:
     to_mx_gbps = ((read_bytes + write_bytes) / 1e9) / (to_mx_time_us / 1e6)
     cuda_2d_gbps = ((read_bytes + write_bytes) / 1e9) / (time_cuda_2d_us / 1e6)
     cuda_3d_gbps = ((read_bytes + write_bytes) / 1e9) / (time_cuda_3d_us / 1e6)
+    cutedsl_3d_gbps = ((read_bytes + write_bytes) / 1e9) / (time_cutedsl_3d_us / 1e6)
 
     return ExperimentResult(
         # time
         to_mx_us=to_mx_time_us,
         cuda_2d_us=time_cuda_2d_us,
         cuda_3d_us=time_cuda_3d_us,
+        cutedsl_3d_us=time_cutedsl_3d_us,
         # mem bw
         to_mx_gbps=to_mx_gbps,
         cuda_2d_gbps=cuda_2d_gbps,
         cuda_3d_gbps=cuda_3d_gbps,
+        cutedsl_3d_gbps=cutedsl_3d_gbps,
     )
 
 
@@ -162,6 +188,8 @@ def print_results(experiments: List[Experiment]):
         "cuda_3d_gbps",
         "cuda_2d_gbps",
         "to_mx_gbps",
+        "cutedsl_3d_us",
+        "cutedsl_3d_gbps",
     ]
     rows = []
     for experiment in experiments:
@@ -175,6 +203,8 @@ def print_results(experiments: List[Experiment]):
                 round(experiment.result.cuda_3d_gbps, 3),
                 round(experiment.result.cuda_2d_gbps, 3),
                 round(experiment.result.to_mx_gbps, 3),
+                experiment.result.cutedsl_3d_us,
+                round(experiment.result.cutedsl_3d_gbps, 3),
             ]
         )
     print(tabulate(rows, headers=headers))
